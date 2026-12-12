@@ -1,11 +1,13 @@
-use std::time::Duration;
-
+use crate::{
+    config::Config,
+    error::AppError,
+    models::{Message, Role, StreamUpdate},
+};
+use futures_util::StreamExt;
 use reqwest::Response;
 use serde::{Deserialize, Serialize};
-
-use crate::{
-    config::Config, error::AppError, models::{Message, Role},
-};
+use std::time::Duration;
+use tokio::sync::mpsc;
 
 /// Base URL for Gemini API model endpoints.
 const API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
@@ -106,6 +108,11 @@ struct PromptFeedback {
     block_reason: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ApiErrorEventlope {
+    error: ApiErrorBody
+}
+
 /// Represents the error object returned by the Gemini API.
 #[derive(Deserialize)]
 struct ApiErrorBody {
@@ -164,11 +171,7 @@ impl LlmClient {
     }
 
     /// Builds a Gemini API request using the most recent conversation messages.
-    fn build_request(
-        &self,
-        history: &[Message],
-        stream: bool,
-    ) -> reqwest::RequestBuilder {
+    fn build_request(&self, history: &[Message], stream: bool) -> reqwest::RequestBuilder {
         let start = history.len().saturating_sub(MAX_HISTORY_MESSAGES);
         let mut recent = &history[start..];
 
@@ -213,17 +216,119 @@ impl LlmClient {
             .json(&body)
     }
 
-    pub async fn complete(&self, history: &[Message])-> Result<AppError, String>{
-        let resp = self. build_request(history, false).send().await?;
+    /// Sends the conversation history and returns the model's reply text.
+    pub async fn complete(&self, history: &[Message]) -> Result<String, AppError> {
+        let resp = self.build_request(history, false).send().await?;
         let resp = check_status(resp).await?;
-        let data = resp.json().await?;
-        
+        let data = resp.json::<ApiResponse>().await?;
+
         if let Some(problem) = data.problem() {
-        return Err(AppError::Llm(problem).to_string());
+            return Err(AppError::Llm(problem));
         }
 
-        
-        
+        let text = data.text();
+
+        if text.is_empty() {
+            return Err(AppError::Llm("Empty response".to_string()));
+        }
+
+        Ok(text)
+    }
+
+    pub async fn stream(&self, history: &[Message],tx: &mpsc::Sender<StreamUpdate>) -> Result<String, AppError> {
+        let resp = self.build_request(history, true).send().await?;
+        let resp = check_status(resp).await?;
+
+        let mut bytes = resp.bytes_stream();
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut full_text = String::new();
+
+        while let Some(chunk) = bytes.next().await {
+            let chunk = chunk?;
+            buffer.extend_from_slice(&chunk);
+
+            while let Some((end, sep_len)) = find_event_end(&buffer) {
+                let raw: Vec<u8> = buffer.drain(..end + sep_len).collect();
+
+                if !handle_event(&raw, &mut full_text, tx).await? {
+                    return Ok(full_text);
+                }
+            }
+        }
+
+        if !buffer.is_empty() && !handle_event(&buffer, &mut full_text, tx).await? {
+            return Ok(full_text);
+        }
+
+        if full_text.is_empty() {
+            return Err(AppError::Llm("Empty response".to_string()));
+        }
+
+        Ok(full_text)
     }
 }
 
+async fn handle_event(raw: &[u8], full_text: &mut String, tx: &mpsc::Sender<StreamUpdate>) -> Result<bool, AppError> {
+    let raw = String::from_utf8_lossy(raw);
+
+    for line in raw.lines() {
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+
+        let chunk: ApiResponse = match serde_json::from_str(data.trim()) {
+            Ok(chunk) => chunk,
+            Err(err) => {
+                tracing::warn!("Skipping unreadable event: {}", err);
+                continue;
+            }
+        };
+
+        if let Some(problem) = chunk.problem() {
+            return Err(AppError::Llm(problem));
+        }
+
+        let text = chunk.text();
+        if text.is_empty() {
+            continue;
+        }
+
+        full_text.push_str(&text);
+
+        if tx.send(StreamUpdate::Delta(text)).await.is_err() {
+            tracing::info!("Client disconnected; stopping stream");
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
+}
+
+async fn check_status(resp: reqwest::Response) -> Result<reqwest::Response, AppError> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(AppError::Llm("rate limit".to_string()));
+    }
+    let body = resp.text().await.unwrap_or_default();
+    let message = serde_json::from_str::<ApiErrorEventlope>(&body)
+        .map(|e| e.error.message)
+        .unwrap_or(body);
+
+    Err(AppError::Llm(format!("{}: {}", status, message)))
+}
+
+fn find_event_end(buf: &[u8]) -> Option<(usize, usize)> {
+    let lf = buf.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2));
+    let crlf = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| (p, 4));
+
+    match (lf, crlf) {
+        (Some(a), Some(b)) => Some(if a.0 < b.0 { a } else { b }),
+        (a, b) => a.or(b),
+    }
+}
