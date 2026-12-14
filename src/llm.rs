@@ -4,7 +4,7 @@ use crate::{
     models::{Message, Role, StreamUpdate},
 };
 use futures_util::StreamExt;
-use reqwest::Response;
+// use reqwest::Response;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -110,7 +110,7 @@ struct PromptFeedback {
 
 #[derive(Deserialize)]
 struct ApiErrorEventlope {
-    error: ApiErrorBody
+    error: ApiErrorBody,
 }
 
 /// Represents the error object returned by the Gemini API.
@@ -235,7 +235,11 @@ impl LlmClient {
         Ok(text)
     }
 
-    pub async fn stream(&self, history: &[Message],tx: &mpsc::Sender<StreamUpdate>) -> Result<String, AppError> {
+    pub async fn stream(
+        &self,
+        history: &[Message],
+        tx: &mpsc::Sender<StreamUpdate>,
+    ) -> Result<String, AppError> {
         let resp = self.build_request(history, true).send().await?;
         let resp = check_status(resp).await?;
 
@@ -268,7 +272,11 @@ impl LlmClient {
     }
 }
 
-async fn handle_event(raw: &[u8], full_text: &mut String, tx: &mpsc::Sender<StreamUpdate>) -> Result<bool, AppError> {
+async fn handle_event(
+    raw: &[u8],
+    full_text: &mut String,
+    tx: &mpsc::Sender<StreamUpdate>,
+) -> Result<bool, AppError> {
     let raw = String::from_utf8_lossy(raw);
 
     for line in raw.lines() {
@@ -331,4 +339,112 @@ fn find_event_end(buf: &[u8]) -> Option<(usize, usize)> {
         (Some(a), Some(b)) => Some(if a.0 < b.0 { a } else { b }),
         (a, b) => a.or(b),
     }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn find_lf_and_crlf_boundaries() {
+        assert_eq!(find_event_end(b"data: x\n\nrest"), Some((7, 2)));
+        assert_eq!(find_event_end(b"data: x\r\n\r\nrest"), Some((7, 4)));
+        assert_eq!(find_event_end(b"partial"), None);
+    }
+
+    #[test]
+    fn reads_text_and_skips_thoughts() {
+        let json = r#"{
+               "candidates": [{
+                   "content": {
+                       "role": "model",
+                       "parts": [
+                           {"text": "Let me think...", "thought": true},
+                           {"text": "Hi "},
+                           {"text": "there"}
+                       ]
+                   }
+               }]
+           }"#;
+
+        let resp: ApiResponse = serde_json::from_str(json).unwrap();
+
+        assert_eq!(resp.text(), "Hi there");
+        assert!(resp.problem().is_none());
+    }
+
+    #[test]
+        fn returns_empty_text_when_there_are_no_candidates() {
+            let response: ApiResponse = serde_json::from_str(r#"{"candidates":[]}"#).unwrap();
+
+            assert_eq!(response.text(), "");
+        }
+
+        #[test]
+        fn reports_api_error() {
+            let json = r#"{
+                "error": {
+                    "message": "Invalid API key"
+                }
+            }"#;
+
+            let response: ApiResponse = serde_json::from_str(json).unwrap();
+
+            assert_eq!(response.problem().as_deref(), Some("Invalid API key"));
+        }
+
+        #[test]
+        fn reports_prompt_block_reason() {
+            let json = r#"{
+                "promptFeedback": {
+                    "blockReason": "SAFETY"
+                }
+            }"#;
+
+            let response: ApiResponse = serde_json::from_str(json).unwrap();
+
+            assert_eq!(
+                response.problem().as_deref(),
+                Some("Gemini blocked this message: SAFETY. Please try again.")
+            );
+        }
+
+        #[test]
+        fn finds_lf_event_separator() {
+            assert_eq!(find_event_end(b"data: {}\n\n"), Some((8, 2)));
+        }
+
+        #[test]
+        fn finds_crlf_event_separator() {
+            assert_eq!(find_event_end(b"data: {}\r\n\r\n"), Some((8, 4)));
+        }
+
+        #[test]
+        fn returns_none_without_event_separator() {
+            assert_eq!(find_event_end(b"data: {}"), None);
+        }
+
+        #[tokio::test]
+        async fn handle_event_sends_text_and_appends_to_full_text() {
+            let raw = br#"data: {"candidates":[{"content":{"parts":[{"text":"Hello"}]}}]}"#;
+            let (tx, mut rx) = mpsc::channel(1);
+            let mut full_text = String::new();
+
+            let keep_streaming = handle_event(raw, &mut full_text, &tx).await.unwrap();
+
+            assert!(keep_streaming);
+            assert_eq!(full_text, "Hello");
+            assert!(matches!(rx.recv().await, Some(StreamUpdate::Delta(text)) if text == "Hello"));
+        }
+
+        #[tokio::test]
+        async fn handle_event_returns_error_for_api_error() {
+            let raw = br#"data: {"error":{"message":"Invalid API key"}}"#;
+            let (tx, _rx) = mpsc::channel(1);
+            let mut full_text = String::new();
+
+            let result = handle_event(raw, &mut full_text, &tx).await;
+
+            assert!(matches!(result, Err(AppError::Llm(message)) if message == "Invalid API key"));
+        }
 }

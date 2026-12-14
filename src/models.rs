@@ -1,3 +1,5 @@
+// use std::clone;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -36,6 +38,7 @@ impl Message {
 }
 
 /// Stores a conversation and its messages.
+#[derive(Deserialize, Serialize, Clone)]
 pub struct Conversation {
     /// Unique identifier for the conversation.
     pub id: Uuid,
@@ -120,8 +123,16 @@ impl From<&Conversation> for ConversationSummary {
 #[derive(Debug, Serialize)]
 pub struct SendMessageResponse {
     /// The assistant's reply text.
-    pub reply: String,
+   pub reply: Message,
 }
+
+#[derive(Debug, Deserialize)]
+pub struct SendMessageRequest {
+    #[allow(dead_code)]
+    pub conversation_id: Option<Uuid>,
+    pub content: String,
+}
+
 
 /// Represents an update received while streaming an assistant response.
 pub enum StreamUpdate {
