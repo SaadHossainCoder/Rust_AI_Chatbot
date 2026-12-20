@@ -5,8 +5,8 @@ mod models;
 mod routes;
 mod store;
 
-use std::net::{ SocketAddr};
-use tower_http::{services::ServeDir, trace::TraceLayer};
+use std::net::SocketAddr;
+use tower_http::{cors::CorsLayer, services::ServeDir, trace::TraceLayer};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -16,25 +16,27 @@ async fn main() {
         .with_env_filter(EnvFilter::from_default_env())
         .init();
 
-    let config =  match config::Config::from_env() {
+    let config = match config::Config::from_env() {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!("Failed to load configuration: {}",err);
+            eprintln!("Failed to load configuration: {}", err);
             std::process::exit(1);
-
         }
     };
 
     let store = store::Store::load(&config.data_file.clone()).await;
-    let llm = llm::LlmClient::new(config.clone()) ;
+    let llm = llm::LlmClient::new(config.clone());
 
-    let state = routes::AppState{store, llm};
+    let state = routes::AppState { store, llm };
 
     let app = routes::router(state)
         .fallback_service(ServeDir::new("./static"))
+        .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http());
 
-    let addr = SocketAddr::from(([127,0,0,1], config.port));
+    let addr = SocketAddr::from(([127, 0, 0, 1], config.port));
+    println!("Listening on: http://localhost:3000/api/v1/health");
+    println!("Listening on: http://127.0.0.1:3000/api/v1/health");
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -50,9 +52,7 @@ async fn main() {
     async fn shutdown_signal() {
         tokio::signal::ctrl_c()
             .await
-        .expect("Failed to receive shutdowm signal");
+            .expect("Failed to receive shutdowm signal");
         tracing::info!("Shutting dowm server");
     }
-
-
 }
